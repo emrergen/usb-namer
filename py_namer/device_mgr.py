@@ -4,6 +4,11 @@ import os
 import re
 from typing import Dict, List, Optional, Tuple
 
+# What a generated rule uses to recognise the device
+MATCH_SERIAL = "serial"  # Follows the device to any USB port
+MATCH_PORT = "port"      # Whatever device of this model is in this USB port
+MATCH_MODEL = "model"    # Every device of this model (not unique)
+
 class DeviceManager:
     """
     Manages USB device detection and udev rule generation.
@@ -49,7 +54,10 @@ class DeviceManager:
             "serial": "",
             "match_type": "NONE",
             "model": "",
-            "current_symlinks": ""
+            "current_symlinks": "",
+            "id_path": "",     # udev ID_PATH, stable per physical USB port
+            "usb_port": "",    # Short form for display, e.g. 1-4.3
+            "video_index": ""  # video4linux only: 0 is normally the image stream
         }
 
         # Query Udev properties
@@ -95,15 +103,34 @@ class DeviceManager:
             if not info["product_id"] and p_match:
                 info["product_id"] = p_match.group(1)
 
+        # Physical location
+        info["id_path"] = props.get("ID_PATH", "")
+        ports = re.findall(r'/(\d+-[\d.]+):\d+\.\d+(?=/)', props.get("DEVPATH", ""))
+        if ports:
+            info["usb_port"] = ports[-1]
+
+        # One camera exposes several /dev/video* nodes; the index tells them apart
+        if info["subsystem"] == "video4linux":
+            try:
+                with open(f"/sys/class/video4linux/{info['name']}/index") as f:
+                    info["video_index"] = f.read().strip()
+            except OSError:
+                pass
+
         # 3. Serial Number Strategy (Replicating namer.sh)
         # Priority: ID_SERIAL_SHORT > ID_SERIAL > ATTRS{serial}
         
         serial_short = props.get("ID_SERIAL_SHORT", "")
         serial_full = props.get("ID_SERIAL", "")
+        # Without a real serial, udev fills ID_SERIAL with just "vendor_model",
+        # which is the same for every device of that model.
+        no_real_serial = serial_full == f"{props.get('ID_VENDOR', '')}_{props.get('ID_MODEL', '')}"
         
         if serial_short:
             info["serial"] = serial_short
             info["match_type"] = "ENV_SHORT"
+        elif no_real_serial:
+            pass
         elif serial_full:
             info["serial"] = serial_full
             info["match_type"] = "ENV_FULL"
@@ -129,8 +156,27 @@ class DeviceManager:
 
         return info
 
-    def generate_rule_content(self, device_info: Dict[str, str], symlink_name: str, use_fallback: bool = False) -> str:
-        """Generates the content of the udev rule file."""
+    def find_conflicts(self, device_info: Dict[str, str], devices: List[Dict[str, str]], match_by: str) -> List[Dict[str, str]]:
+        """Connected devices in other USB ports that the same rule would also match."""
+        if match_by == MATCH_PORT:
+            return []
+        keys = ["subsystem", "vendor_id", "product_id", "video_index"]
+        if match_by == MATCH_SERIAL:
+            keys.append("serial")
+        return [d for d in devices
+                if d["id_path"] != device_info["id_path"]
+                and all(d[k] == device_info[k] for k in keys)]
+
+    def recommend_match(self, device_info: Dict[str, str], devices: List[Dict[str, str]]) -> str:
+        """Serial if it really identifies the device, otherwise the USB port."""
+        if device_info["serial"] and not self.find_conflicts(device_info, devices, MATCH_SERIAL):
+            return MATCH_SERIAL
+        if device_info["id_path"]:
+            return MATCH_PORT
+        return MATCH_MODEL
+
+    def generate_rule_content(self, device_info: Dict[str, str], symlink_name: str, match_by: str) -> str:
+        """Generates the content of the udev rule file. match_by is one of the MATCH_* constants."""
         
         subsystem = device_info.get("subsystem", "usb")
         vendor = device_info.get("vendor_id")
@@ -157,7 +203,20 @@ class DeviceManager:
 
         rule_part = ""
         
-        if serial and not use_fallback:
+        # Pin the video node, otherwise all nodes of one camera compete for the name
+        video_index = device_info.get("video_index")
+        index_match = f'ATTR{{index}}=="{video_index}", ' if video_index else ""
+        
+        if match_by == MATCH_PORT:
+            id_path = device_info.get("id_path")
+            if not id_path:
+                raise ValueError("Device has no USB port path")
+            header += f"# Match: USB port {device_info.get('usb_port')} - the name stays with the port, not the device\n\n"
+            rule_part = f'SUBSYSTEM=="{subsystem}", ATTRS{{idVendor}}=="{vendor}", ATTRS{{idProduct}}=="{product}", ENV{{ID_PATH}}=="{id_path}", {index_match}MODE="0666", GROUP="{group}", SYMLINK+="{symlink_name}"'
+            
+        elif match_by == MATCH_SERIAL:
+            if not serial:
+                raise ValueError("Device has no serial number")
             header += f"# Match: {match_type}\n# Serial: {serial}\n\n"
             
             if match_type == "ENV_SHORT":
@@ -167,19 +226,22 @@ class DeviceManager:
             else:
                 match_key = 'ATTRS{serial}' # Fallback representation
             
-            rule_part = f'SUBSYSTEM=="{subsystem}", ATTRS{{idVendor}}=="{vendor}", ATTRS{{idProduct}}=="{product}", {match_key}=="{serial}", MODE="0666", GROUP="{group}", SYMLINK+="{symlink_name}"'
+            rule_part = f'SUBSYSTEM=="{subsystem}", ATTRS{{idVendor}}=="{vendor}", ATTRS{{idProduct}}=="{product}", {match_key}=="{serial}", {index_match}MODE="0666", GROUP="{group}", SYMLINK+="{symlink_name}"'
             
         else:
             header += "# WARNING: No unique serial used - will match any device with same vendor/product ID\n\n"
-            rule_part = f'SUBSYSTEM=="{subsystem}", ATTRS{{idVendor}}=="{vendor}", ATTRS{{idProduct}}=="{product}", MODE="0666", GROUP="{group}", SYMLINK+="{symlink_name}"'
+            rule_part = f'SUBSYSTEM=="{subsystem}", ATTRS{{idVendor}}=="{vendor}", ATTRS{{idProduct}}=="{product}", {index_match}MODE="0666", GROUP="{group}", SYMLINK+="{symlink_name}"'
 
         return header + rule_part + "\n"
 
+    def rule_path(self, symlink_name: str) -> str:
+        """Rule file that belongs to a symlink name."""
+        symlink_name = re.sub(r'[^a-zA-Z0-9_-]', '', symlink_name)
+        return f"/etc/udev/rules.d/99-{symlink_name}.rules"
+
     def write_rule_file(self, symlink_name: str, content: str) -> Tuple[bool, str]:
         """Writes the rule file to /etc/udev/rules.d/"""
-        # Clean symlink name
-        symlink_name = re.sub(r'[^a-zA-Z0-9_-]', '', symlink_name)
-        filename = f"/etc/udev/rules.d/99-{symlink_name}.rules"
+        filename = self.rule_path(symlink_name)
         
         try:
             if os.geteuid() != 0:

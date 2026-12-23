@@ -9,13 +9,13 @@ def test_backend():
     devices = mgr.list_potential_devices()
     print(f"Found {len(devices)} potential devices: {devices}")
     
-    for dev in devices:
-        print(f"--- Info for {dev} ---")
-        info = mgr.get_device_info(dev)
+    infos = [mgr.get_device_info(dev) for dev in devices]
+    for info in infos:
+        print(f"--- Info for {info['device']} ---")
         print(info)
         
         print("Generating rule preview...")
-        rule = mgr.generate_rule_content(info, "test_symlink_name")
+        rule = mgr.generate_rule_content(info, "test_symlink_name", mgr.recommend_match(info, infos))
         print(rule)
         print("----------------------")
         

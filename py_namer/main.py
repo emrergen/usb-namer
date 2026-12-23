@@ -5,7 +5,7 @@ import threading
 import sys
 import os
 import subprocess
-from device_mgr import DeviceManager
+from device_mgr import DeviceManager, MATCH_SERIAL, MATCH_PORT, MATCH_MODEL
 
 # Auto-elevation logic
 def ensure_root():
@@ -137,6 +137,7 @@ class USBNamerApp:
         
         self.mgr = DeviceManager()
         self.devices = [] # List of dicts
+        self.match_path = None # Device the "Identify by" choice was preset for
         self.auto_refresh_enabled = True
         
         self.style_ui()
@@ -183,6 +184,10 @@ class USBNamerApp:
         style.map("TCheckbutton",
                   background=[('active', bg_color)], # Keep background dark on hover
                   foreground=[('active', fg_color)]) # Keep text white on hover
+        style.configure("TRadiobutton", background=bg_color, foreground=fg_color)
+        style.map("TRadiobutton",
+                  background=[('active', bg_color)],
+                  foreground=[('disabled', '#888888'), ('active', fg_color)])
         
         # Treeview
         
@@ -232,7 +237,7 @@ class USBNamerApp:
         frame_list = ttk.LabelFrame(paned, text="Connected Devices", padding=5)
         paned.add(frame_list, weight=2)
         
-        columns = ("device", "subsystem", "vendor", "product", "serial", "symlinks", "model")
+        columns = ("device", "subsystem", "vendor", "product", "serial", "symlinks", "model", "port")
         self.tree = ttk.Treeview(frame_list, columns=columns, show="headings", selectmode="browse")
         
         self.tree.heading("device", text="Device Path")
@@ -242,6 +247,7 @@ class USBNamerApp:
         self.tree.heading("serial", text="Serial Number")
         self.tree.heading("symlinks", text="Current Symlinks")
         self.tree.heading("model", text="Model")
+        self.tree.heading("port", text="USB Port")
         
         self.tree.column("device", width=100)
         self.tree.column("subsystem", width=80)
@@ -250,6 +256,7 @@ class USBNamerApp:
         self.tree.column("serial", width=120)
         self.tree.column("symlinks", width=150)
         self.tree.column("model", width=150)
+        self.tree.column("port", width=70)
 
         # Scrollbar
         scrollbar = ttk.Scrollbar(frame_list, orient=tk.VERTICAL, command=self.tree.yview)
@@ -274,9 +281,19 @@ class USBNamerApp:
         self.ent_symlink.grid(row=1, column=1, sticky=tk.W, pady=5)
         ttk.Label(frame_detail, text="(e.g., my_camera, arduino_mega)").grid(row=1, column=2, sticky=tk.W, padx=5)
 
-        self.var_fallback = tk.BooleanVar()
-        self.chk_fallback = ttk.Checkbutton(frame_detail, text="Force Non-Unique Rule (Use Vendor/Product if Serial missing)", variable=self.var_fallback)
-        self.chk_fallback.grid(row=2, column=1, columnspan=2, sticky=tk.W, pady=5)
+        ttk.Label(frame_detail, text="Identify by:").grid(row=2, column=0, sticky=tk.NW, pady=5)
+        match_frame = ttk.Frame(frame_detail)
+        match_frame.grid(row=2, column=1, columnspan=2, sticky=tk.W, pady=5)
+        self.var_match = tk.StringVar(value=MATCH_SERIAL)
+        self.match_buttons = {}
+        for mode, text in (
+            (MATCH_SERIAL, "Serial number (name follows the device to any port)"),
+            (MATCH_PORT, "USB port (for identical devices; keep each one in its own port)"),
+            (MATCH_MODEL, "Vendor/Product only (not unique)"),
+        ):
+            btn = ttk.Radiobutton(match_frame, text=text, value=mode, variable=self.var_match, state=tk.DISABLED)
+            btn.pack(anchor=tk.W)
+            self.match_buttons[mode] = btn
 
         # Buttons
         btn_frame = ttk.Frame(frame_detail)
@@ -367,7 +384,8 @@ class USBNamerApp:
                 info["product_id"],
                 serial_disp,
                 info.get("current_symlinks", ""),
-                info["model"]
+                info["model"],
+                info["usb_port"]
             ))
             
             # Restore selection
@@ -401,6 +419,17 @@ class USBNamerApp:
         else:
              self.btn_delete.config(state=tk.DISABLED)
         
+        # Preset how to identify the device, but keep the user's choice across refreshes
+        info = self.find_device_info_by_path(path)
+        if info:
+            self.match_buttons[MATCH_SERIAL].config(state=tk.NORMAL if info["serial"] else tk.DISABLED)
+            self.match_buttons[MATCH_PORT].config(state=tk.NORMAL if info["id_path"] else tk.DISABLED)
+            self.match_buttons[MATCH_MODEL].config(state=tk.NORMAL)
+            key = (path, info["id_path"], info["serial"])
+            if self.match_path != key:
+                self.match_path = key
+                self.var_match.set(self.mgr.recommend_match(info, self.devices))
+        
         # Auto-fill suggested name? nah let user type
         
     def find_device_info_by_path(self, path):
@@ -427,20 +456,22 @@ class USBNamerApp:
             messagebox.showerror("Error", "Device info lost. Please refresh.")
             return
             
-        # Warning if no serial and force not checked
-        if not dev_info.get("serial") and not self.var_fallback.get():
-             resp = messagebox.askyesno("Warning", "This device has no unique Serial Number!\n\nUse Vendor/Product ID match? (Not unique for identical devices)", icon='warning')
-             if resp:
-                 self.var_fallback.set(True)
-             else:
+        # Warn if other connected devices would get the same name
+        match_by = self.var_match.get()
+        conflicts = self.mgr.find_conflicts(dev_info, self.devices, match_by)
+        if conflicts:
+             others = ", ".join(d["device"] for d in conflicts)
+             if not messagebox.askyesno("Warning", f"This rule also matches: {others}\n\nThey would all compete for the name {name}. Choose \"USB port\" to tell identical devices apart.\n\nCreate it anyway?", icon='warning'):
                  return
 
-        content = self.mgr.generate_rule_content(dev_info, name, self.var_fallback.get())
+        content = self.mgr.generate_rule_content(dev_info, name, match_by)
+        rule_path = self.mgr.rule_path(name)
+        overwrite = "\n\nThis name is already in use. Its existing rule will be REPLACED." if os.path.exists(rule_path) else ""
         
         # Preview
         # Could show a dialog previewing the file content
         
-        if messagebox.askyesno("Confirm", f"Create rule for {name}?\n\nTarget: /etc/udev/rules.d/99-{name}.rules", icon='question'):
+        if messagebox.askyesno("Confirm", f"Create rule for {name}?\n\nTarget: {rule_path}{overwrite}", icon='warning' if overwrite else 'question'):
             success, msg = self.mgr.write_rule_file(name, content)
             if success:
                 # Auto-reload logic

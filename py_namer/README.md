@@ -32,6 +32,7 @@ sudo apt-get install python3-tk
 2. **Create a Rule:**
    - Select a device from the list.
    - Enter a **Symlink Name** (e.g., `my_camera`).
+   - Check **Identify by**. The app preselects the best option (see below).
    - Click **Create udev Rule**.
    - Review the success message.
 
@@ -45,9 +46,17 @@ sudo apt-get install python3-tk
    - If multiple symlinks exist, select the one to remove.
 
 
+## Two Identical Devices (e.g. two Logitech C920 cameras)
+
+Some devices have no serial number, so two of the same model look identical to udev. For these the app selects **Identify by: USB port**, and the rule matches the port the device is plugged into (the **USB Port** column).
+
+- Create one rule per device, each with a different name.
+- The name belongs to the **port**. If you swap the two cables, the names swap too. If you move a device or its hub to another port, create the rule again.
+- A camera usually has two `/dev/video*` nodes. Name the one that carries the image, normally the lower number of each pair (e.g. `video0` and `video2`).
+
 ## Troubleshooting
 
-- **No Serial Number?**: Some cheap USB-Serial converters don't have unique serial numbers. The app will warn you and offer to create a rule based on Vendor/Product ID only (allowing multiple identical devices to match).
+- **No Serial Number?**: The app identifies the device by USB port instead. See the section above.
 - **Not appearing in list?**: Ensure the device is recognized by the kernel (`dmesg` or `lsusb`).
 - **Permission Denied**: Did you run with `sudo`?
 
